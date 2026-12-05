@@ -1,0 +1,9 @@
+# SAMのビルド結果
+.aws-sam/
+# デプロイ時の入力値（トークンなどが保存されることがあるので公開しない）
+samconfig.toml
+# Python
+__pycache__/
+*.pyc
+# macOS
+.DS_Store

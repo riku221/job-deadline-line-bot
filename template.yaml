@@ -1,0 +1,99 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: 就活の締切を管理するLINE bot（Lambda + DynamoDB + EventBridge + Textract）
+
+# ------------------------------------------------------------------
+# デプロイ時に入力する値。秘密の値はファイルに書かず、ここで受け取る
+# ------------------------------------------------------------------
+Parameters:
+  LineChannelAccessToken:
+    Type: String
+    NoEcho: true
+    Description: LINEのチャネルアクセストークン
+  LineChannelSecret:
+    Type: String
+    NoEcho: true
+    Description: LINEのチャネルシークレット（署名の検証に使う）
+  LineUserId:
+    Type: String
+    NoEcho: true
+    Description: 通知を受け取る自分のLINEユーザーID
+  TextractRegion:
+    Type: String
+    Default: ap-northeast-1
+    Description: 画像の文字認識（Textract）を呼ぶリージョン。日本語は東京で利用できる
+
+Resources:
+  # ----------------------------------------------------------------
+  # 締切データを保存する表
+  # スタックを消しても、データは消えないように残す
+  # ----------------------------------------------------------------
+  DeadlinesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  # ----------------------------------------------------------------
+  # botの本体。LINEからのメッセージと、毎朝・毎晩の通知の両方を処理する
+  # ----------------------------------------------------------------
+  BotFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - arm64
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref DeadlinesTable
+          LINE_CHANNEL_ACCESS_TOKEN: !Ref LineChannelAccessToken
+          LINE_CHANNEL_SECRET: !Ref LineChannelSecret
+          LINE_USER_ID: !Ref LineUserId
+          TEXTRACT_REGION: !Ref TextractRegion
+          DAYS_AHEAD: "3"
+
+      # LINEのWebhookの受け口（LINE側の署名をコードで検証する）
+      FunctionUrlConfig:
+        AuthType: NONE
+
+      # 毎朝8時・毎晩21時（日本時間）。cronはUTCで書く
+      Events:
+        Morning:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 23 * * ? *)
+            Input: '{"mode": "morning"}'
+        Evening:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 12 * * ? *)
+            Input: '{"mode": "evening"}'
+
+      # 最小権限：この表の読み書きと、画像の文字認識だけ
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DeadlinesTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - textract:DetectDocumentText
+              Resource: "*"
+
+Outputs:
+  WebhookUrl:
+    Description: LINE DevelopersのWebhook URLに貼るURL
+    Value: !GetAtt BotFunctionUrl.FunctionUrl
+  TableName:
+    Description: 締切データの表の名前
+    Value: !Ref DeadlinesTable
