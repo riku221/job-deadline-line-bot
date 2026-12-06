@@ -26,7 +26,6 @@ LINE_TOKEN = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]            # チャネル�
 LINE_USER_ID = os.environ["LINE_USER_ID"]                       # 自分のユーザーID
 LINE_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")         # 受付用の関数だけ必要
 DAYS_AHEAD = int(os.environ.get("DAYS_AHEAD", "3"))             # 朝の通知で何日先まで出すか
-TEXTRACT_REGION = os.environ.get("TEXTRACT_REGION", "ap-northeast-1")  # 日本語の文字認識が使えるリージョン
 
 JST = datetime.timezone(datetime.timedelta(hours=9))
 WEEKDAYS = "月火水木金土日"
@@ -52,9 +51,9 @@ HELP_TEXT = """【使い方】
 ・サーバーワークスまであと何日？　・12月後半の予定は？
 ・来週の水曜空いてる？　・DTSの説明会終わったっけ？
 
-■ まとめて・画像で登録
-・案内メールの日時部分をそのまま貼る（空行で区切れば何件でも）
-・説明会の予約完了画面などのスクショを送る → 候補から選んで登録
+■ まとめて・メールから登録
+・案内メールの本文を丸ごと貼る → 日時と企業名を読み取って候補を表示
+・日時部分を空行で区切って貼れば、何件でもまとめて登録
 
 ■ 報告する
 ・Qsolの面談終わった / 書類提出完了　→ 完了に
@@ -473,7 +472,41 @@ def pick(items, index_text):
 # 各コマンド
 # ====================================================================
 
+FORCE_PREFIX = "それでも登録 "
+
+
+def find_similar(d, time_str, company):
+    """同じ日に、同じ企業か同じ開始時刻の予定があれば返す"""
+    key = squash(company)
+    similar = []
+    for x_d, x in active_items():
+        if x_d != d:
+            continue
+        other = squash(x.get("company", ""))
+        same_company = key and other and (key in other or other in key)
+        same_time = time_str and x.get("time") == time_str
+        if same_company or same_time:
+            similar.append((x, "同じ企業" if same_company else "同じ時刻"))
+    return similar
+
+
+def similar_warning(text, d, time_str, company, task, similar):
+    lines = ["⚠️ 似た予定がすでに登録されています。"]
+    for x, why in similar[:3]:
+        lines.append(f"・{fmt_date(d)} {x.get('time', '')} {x.get('company', '')}：{x.get('task', '')}（{why}）")
+    lines.append(f"\n登録しようとした予定：\n・{fmt_date(d)} {time_str or ''} {company}：{task}")
+    lines.append("\n重複なら「登録しない」、別の予定なら「それでも登録」を押してください。")
+    items = [{"type": "action", "action": {"type": "message", "label": "それでも登録", "text": (FORCE_PREFIX + text)[:300]}},
+             {"type": "action", "action": {"type": "message", "label": "登録しない", "text": "一覧"}}]
+    for x, _ in similar[:3]:
+        items.append({"type": "action", "action": pb(f"前の予定を見る"[:20], f"act=detail&id={x['id']}", "前の予定を見る")})
+    return "\n".join(lines), {"items": items}
+
+
 def cmd_register(text):
+    force = text.startswith(FORCE_PREFIX)
+    if force:
+        text = text[len(FORCE_PREFIX):]
     dates, _ = find_all_dates(unicodedata.normalize("NFKC", text))
     if len(dates) >= 2:
         shown = "、".join(fmt_date(d) for d in dates)
@@ -491,6 +524,10 @@ def cmd_register(text):
         if "?" in text or "予定" in text:
             return f"{fmt_date(d)}の予定はありません。", quick_reply([("一覧", "一覧"), ("今週", "今週")])
         return ("企業名が読み取れませんでした。\n例：12月23日にDTSで説明会", None)
+    if not force:
+        similar = find_similar(d, time_str, company)
+        if similar:
+            return similar_warning(text, d, time_str, company, task, similar)
     item = {
         "id": uuid.uuid4().hex[:8],
         "company": company,
@@ -1168,7 +1205,7 @@ def cmd_cancel_natural(text):
 # ====================================================================
 
 REVIEW_TASK_RE = re.compile(r"面接|面談|GD|グループ|選考|インターン|テスト|SPI|座談会|説明会")
-COMMAND_RE = re.compile(r"^(一覧|今日|明日|今週|実績|ヘルプ|使い方|完了|戻す|削除|詳細|変更|メモ|振り返り|実績登録|今はしない)")
+COMMAND_RE = re.compile(r"^(一覧|今日|明日|今週|実績|ヘルプ|使い方|完了|戻す|削除|詳細|変更|メモ|振り返り|実績登録|今はしない|それでも登録)")
 
 
 def get_state():
@@ -1295,52 +1332,61 @@ def try_multi_register(raw):
         if not p or not p[2]:
             return None   # 1件でも読めなければ、まとめて登録はしない
         parsed.append(p)
-    created = [register_item(*p) for p in parsed]
+    created, skipped = [], []
+    for p in parsed:
+        if find_similar(p[0], p[1], p[2]):
+            skipped.append(p)
+        else:
+            created.append(register_item(*p))
     ids = {x["id"] for x in created}
     numbered = [(i, d, x) for i, (d, x) in enumerate(active_items(), start=1) if x["id"] in ids]
     lines = [f"{len(numbered)}件まとめて登録しました。"] + [line_for(i, d, x) for i, d, x in numbered]
+    if skipped:
+        lines.append("\n⚠️ 似た予定がすでにあるため、登録しなかったもの：")
+        lines += [f"・{fmt_date(d)} {t or ''} {c}：{k}" for d, t, c, k in skipped]
+        lines.append("別の予定なら、1件ずつ送り直してください。")
     buttons = [("一覧", "一覧")] + [(f"取消{i} {x.get('company', '')}", f"削除 {i}") for i, d, x in numbered[:12]]
     return "\n".join(lines), quick_reply(buttons)
 
 
 # ====================================================================
-# 画像から登録（Amazon Textractで文字を読み取る）
+# 案内メールの本文を貼り付けて登録
+#   説明会の申し込み完了メールなどを丸ごと貼ると、開催日時と企業名を探して候補を出す
 # ====================================================================
 
 SKIP_LINE_RE = re.compile(r"予約日|申込日|申し込み日|受付日|送信日|発行日|作成日|更新日|Copyright|©")
+NAME_CHARS = r"[^\s、。<>＜＞「」『』()（）【】:：/・\n]"
 COMPANY_HINTS = [
-    re.compile(r"【([^】]{2,30})】"),
-    re.compile(r"(?:株式会社|\(株\)|㈱)\s*([^\s、。様\n]{2,30})"),
-    re.compile(r"([^\s、。\n]{2,30}?)\s*(?:株式会社|\(株\)|㈱)"),
-    re.compile(r"(?:企業名|会社名)\s*[:：]\s*([^\s\n]{2,30})"),
+    re.compile(r"(" + NAME_CHARS + r"{2,30}?)\s*(?:株式会社|\(株\)|㈱)"),      # KDDIアイレット株式会社
+    re.compile(r"(?:株式会社|\(株\)|㈱)\s*(" + NAME_CHARS + r"{2,30})"),        # 株式会社ボードルア
+    re.compile(r"【([^】]{2,30})】"),                                              # 【ボードルア】様
+    re.compile(r"(?:企業名|会社名)\s*[:：]\s*(" + NAME_CHARS + r"{2,30})"),
 ]
+# 【】の中でも、企業名ではないもの
+NOT_COMPANY_RE = re.compile(r"オンライン|対面|重要|再送|ご案内|案内|日程|確定|変更|新卒|採用|年度|卒|説明会|面接|選考|インターン|締切|お知らせ")
 
 
-def fetch_line_image(message_id):
-    request = urllib.request.Request(
-        f"https://api-data.line.me/v2/bot/message/{message_id}/content",
-        headers={"Authorization": f"Bearer {LINE_TOKEN}"},
-    )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        return response.read()
-
-
-def ocr_text(image_bytes):
-    client = boto3.client("textract", region_name=TEXTRACT_REGION)
-    result = client.detect_document_text(Document={"Bytes": image_bytes})
-    return "\n".join(b["Text"] for b in result.get("Blocks", []) if b.get("BlockType") == "LINE")
+def guess_company(text):
+    """案内メールやスクショの文字から企業名を推定する（行の途中で改行されていても読めるようにつなげる）"""
+    # まず行ごとに探し、見つからなければ改行をつなげて探す（「KDDI\nアイレット株式会社」のような折り返し対策）
+    def search(source):
+        for pattern in COMPANY_HINTS:
+            for m in pattern.finditer(source):
+                name = m.group(1).strip()
+                if name and not NOT_COMPANY_RE.search(name):
+                    return name
+        return ""
+    by_line, joined = search(text), search(re.sub(r"\n", "", text))
+    if by_line and joined and joined != by_line and joined.endswith(by_line):
+        return joined   # 「アイレット」より「KDDIアイレット」
+    return by_line or joined
 
 
 def candidates_from_text(text):
     """読み取った文字から、登録できそうな予定の候補を作る"""
     text = unicodedata.normalize("NFKC", text)
-    company = ""
-    for pattern in COMPANY_HINTS:
-        m = pattern.search(text)
-        if m:
-            company = m.group(1).strip()
-            break
-    task = next((w for w in TASK_WORDS if w in text), "")
+    company = guess_company(text)
+    task = next((w for w in TASK_WORDS if w in re.sub(r"\n", "", text)), "")
     lines = [l.strip() for l in text.split("\n") if l.strip()]
     found, seen = [], set()
     for n, line in enumerate(lines):
@@ -1371,22 +1417,20 @@ def candidates_from_text(text):
     return found
 
 
-def handle_image(message_id):
-    try:
-        text = ocr_text(fetch_line_image(message_id))
-    except Exception as e:
-        print(f"画像の読み取りエラー: {e!r}")
-        return ("画像の文字を読み取れませんでした。\nしばらくしてから送り直すか、文字で登録してください。\n"
-                "例：12/10 13:30 インフォテック 説明会"), None
-    candidates = candidates_from_text(text)
+def cmd_from_mail(raw):
+    """長い文章（案内メールの本文など）から、登録候補をボタンで出す"""
+    candidates = candidates_from_text(raw)
     if not candidates:
-        preview = "\n".join(text.split("\n")[:8])
-        return (f"日付が見つかりませんでした。\n\n読み取った文字：\n{preview[:300]}"), None
-    lines = ["🖼 画像から読み取りました。登録するものを押してください。"] + [f"・{c}" for c, _ in candidates]
+        return None
+    lines = ["✉️ 本文から読み取りました。登録するものを押してください。"] + [f"・{c}" for c, _ in candidates]
     if any("企業名" in c for c, _ in candidates):
-        lines.append("\n企業名が読めなかったものは、文字で送り直してください。")
+        lines.append("\n企業名が読めなかったものは、「日付 企業名 予定」の形で送ってください。")
     buttons = [(label, c) for c, label in candidates if "企業名" not in c]
     return "\n".join(lines), quick_reply(buttons + [("やめる", "一覧")])
+
+
+IMAGE_REPLY = ("画像には対応していません。\n"
+               "案内メールの本文をコピーしてそのまま貼り付けると、日時と企業名を読み取って登録できます。")
 
 
 def handle_message(raw):
@@ -1415,6 +1459,10 @@ def handle_message(raw):
     result = try_multi_register(raw)
     if result:
         return result
+    if len([l for l in raw.split("\n") if l.strip()]) >= 4:   # 何行もある文章はメールの本文とみなす
+        result = cmd_from_mail(raw)
+        if result:
+            return result
     return handle_text(raw)
 
 
@@ -1422,6 +1470,9 @@ def handle_text(text):
     """メッセージ1通に対する返事（文字列, ボタン）を返す"""
     text = unicodedata.normalize("NFKC", text).strip()
     text = re.sub(r"\s+", " ", text)
+
+    if text.startswith(FORCE_PREFIX):   # 似た予定の確認で「それでも登録」が押された
+        return cmd_register(text) or ("登録できませんでした。", None)
 
     simple = {
         "一覧": lambda: cmd_list("all"), "いちらん": lambda: cmd_list("all"), "list": lambda: cmd_list("all"),
@@ -1562,7 +1613,7 @@ def handle_webhook(event):
             elif kind == "postback":
                 answer, quick = handle_postback(ev["postback"].get("data", ""), ev["postback"].get("params") or {})
             elif kind == "image":
-                answer, quick = handle_image(ev["message"]["id"])
+                answer, quick = IMAGE_REPLY, None
             else:
                 answer, quick = handle_message(ev["message"]["text"])
         except ValueError:
